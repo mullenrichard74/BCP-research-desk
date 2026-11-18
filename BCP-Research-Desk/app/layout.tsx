@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import "./opportunity-classification.css";
 
 export const metadata: Metadata = {
   title: "The Black Capital Project | Research Desk",

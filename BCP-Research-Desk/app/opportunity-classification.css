@@ -1,0 +1,11 @@
+.badge.open{color:#24513d;background:#e2eddf;border-color:#c8dcc5}
+.badge.pathway{color:#385c78;background:#e2edf4;border-color:#c8dce8}
+.badge.pipeline{color:#765d2b;background:#f4eedc;border-color:#e8ddb8}
+.badge.historical{color:#665b73;background:#eeeaf2;border-color:#ddd5e6}
+.badge.hold{color:#89564d;background:#f4e9e5;border-color:#e9d4cd}
+.badge.stale-watch{color:#776b3c;background:#f2efdF;border-color:#e4ddb9}
+.classification-history{border-top:1px solid var(--line);margin-top:20px;padding-top:18px}
+.classification-history p{font-size:11px;border-bottom:1px solid var(--line);padding:10px 0}
+.classification-guide{margin:18px 0;padding:14px 18px;border:1px solid var(--line);border-radius:6px;background:#fafaf5}
+.classification-guide summary{cursor:pointer;font-size:11px;font-weight:600}
+.classification-guide p{display:flex;align-items:center;gap:8px;margin:12px 0 0;font-size:10px}
