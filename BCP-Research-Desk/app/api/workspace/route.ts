@@ -17,7 +17,7 @@ type OpportunityRecord = Record<string, unknown>;
 const privateResponseHeaders = { 'Cache-Control': 'private, no-store, max-age=0' };
 
 export async function GET(request: Request) {
-  if (!await getVerifiedAccessSubject(request)) {
+  if (!await getVerifiedAccessSubject(request, { diagnosticLogging: true })) {
     return Response.json({ error: 'Authentication required' }, { status: 401, headers: privateResponseHeaders });
   }
   try {
@@ -41,7 +41,7 @@ export async function GET(request: Request) {
 }
 
 export async function PUT(request:Request) {
-  const reviewerIdentity = await getVerifiedAccessSubject(request);
+  const reviewerIdentity = await getVerifiedAccessSubject(request, { diagnosticLogging: true });
   if (!reviewerIdentity) {
     return Response.json({ error: 'Authentication required' }, { status: 401, headers: privateResponseHeaders });
   }

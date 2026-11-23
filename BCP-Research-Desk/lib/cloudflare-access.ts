@@ -13,8 +13,27 @@ type AccessConfig = {
   localJwksJson?: string;
   fetcher?: typeof fetch;
   now?: number;
-  debug?: (message: string) => void;
+  onVerificationFailure?: (
+    stage: AccessVerificationStage,
+    reason: AccessVerificationFailure,
+  ) => void;
 };
+
+type AccessVerificationStage = 'assertion' | 'configuration' | 'claims' | 'jwks' | 'signature';
+type AccessVerificationFailure =
+  | 'missing-assertion'
+  | 'invalid-assertion-length'
+  | 'invalid-access-configuration'
+  | 'invalid-assertion-format'
+  | 'invalid-assertion-header'
+  | 'invalid-time-claims'
+  | 'issuer-mismatch'
+  | 'missing-subject'
+  | 'audience-mismatch'
+  | 'jwks-fetch-failure'
+  | 'signing-key-not-found'
+  | 'invalid-signing-key'
+  | 'signature-verification-failure';
 
 type AccessJwk = JsonWebKey & { kid?: string; alg?: string; use?: string };
 type CachedKeys = { expiresAt: number; keys: AccessJwk[] };
@@ -104,25 +123,64 @@ export async function verifyCloudflareAccessAssertion(
   const assertion = request.headers.get('Cf-Access-Jwt-Assertion');
   const audience = config.audience?.trim();
   const issuer = config.teamDomain ? accessIssuer(config.teamDomain, config.allowLocalHttp === true) : undefined;
-  if (!assertion || assertion.length > MAX_ASSERTION_LENGTH || !audience || !issuer) return null;
+  const reportFailure = (stage: AccessVerificationStage, reason: AccessVerificationFailure) => {
+    config.onVerificationFailure?.(stage, reason);
+  };
+  if (!assertion) {
+    reportFailure('assertion', 'missing-assertion');
+    return null;
+  }
+  if (assertion.length > MAX_ASSERTION_LENGTH) {
+    reportFailure('assertion', 'invalid-assertion-length');
+    return null;
+  }
+  if (!audience || !issuer) {
+    reportFailure('configuration', 'invalid-access-configuration');
+    return null;
+  }
 
   const parts = assertion.split('.');
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3) {
+    reportFailure('assertion', 'invalid-assertion-format');
+    return null;
+  }
+
+  let header: { alg?: unknown; kid?: unknown };
+  let claims: AccessClaims;
+  try {
+    header = decodeJsonSegment<{ alg?: unknown; kid?: unknown }>(parts[0]);
+    claims = decodeJsonSegment<AccessClaims>(parts[1]);
+  } catch {
+    reportFailure('assertion', 'invalid-assertion-format');
+    return null;
+  }
 
   try {
-    const header = decodeJsonSegment<{ alg?: unknown; kid?: unknown }>(parts[0]);
-    const claims = decodeJsonSegment<AccessClaims>(parts[1]);
     if (header.alg !== 'RS256' || typeof header.kid !== 'string') {
-      config.debug?.('JWT algorithm or key identifier is invalid');
+      reportFailure('assertion', 'invalid-assertion-header');
       return null;
     }
-    if (!Number.isFinite(claims.exp) || (claims.exp as number) <= (config.now ?? Date.now()) / 1000) return null;
-    if (claims.nbf !== undefined && (!Number.isFinite(claims.nbf) || (claims.nbf as number) > (config.now ?? Date.now()) / 1000)) return null;
+    if (!Number.isFinite(claims.exp) || (claims.exp as number) <= (config.now ?? Date.now()) / 1000) {
+      reportFailure('claims', 'invalid-time-claims');
+      return null;
+    }
+    if (claims.nbf !== undefined && (!Number.isFinite(claims.nbf) || (claims.nbf as number) > (config.now ?? Date.now()) / 1000)) {
+      reportFailure('claims', 'invalid-time-claims');
+      return null;
+    }
+    if (claims.iss !== issuer) {
+      reportFailure('claims', 'issuer-mismatch');
+      return null;
+    }
+    if (typeof claims.sub !== 'string' || !claims.sub.trim()) {
+      reportFailure('claims', 'missing-subject');
+      return null;
+    }
     const audiences = typeof claims.aud === 'string'
       ? [claims.aud]
       : Array.isArray(claims.aud) ? claims.aud : [];
-    if (claims.iss !== issuer || typeof claims.sub !== 'string' || !claims.sub.trim() || !audiences.includes(audience)) {
-      config.debug?.(`JWT claim checks failed (issuer=${claims.iss === issuer}, subject=${typeof claims.sub === 'string' && Boolean(claims.sub.trim())}, audience=${audiences.includes(audience)})`);
+    if (!audiences.includes(audience)) {
+      reportFailure('claims', 'audience-mismatch');
       return null;
     }
 
@@ -137,7 +195,18 @@ export async function verifyCloudflareAccessAssertion(
       keys = await getJwks(issuer, fetcher, now, true);
       key = keys?.find((candidate) => candidate.kid === header.kid);
     }
-    if (!key || key.kty !== 'RSA' || (key.use && key.use !== 'sig') || (key.alg && key.alg !== 'RS256')) return null;
+    if (!keys) {
+      reportFailure('jwks', 'jwks-fetch-failure');
+      return null;
+    }
+    if (!key) {
+      reportFailure('jwks', 'signing-key-not-found');
+      return null;
+    }
+    if (key.kty !== 'RSA' || (key.use && key.use !== 'sig') || (key.alg && key.alg !== 'RS256')) {
+      reportFailure('jwks', 'invalid-signing-key');
+      return null;
+    }
 
     const publicKey = await crypto.subtle.importKey(
       'jwk',
@@ -156,8 +225,13 @@ export async function verifyCloudflareAccessAssertion(
       signatureBuffer,
       signedContent,
     );
-    return valid ? claims.sub : null;
+    if (!valid) {
+      reportFailure('signature', 'signature-verification-failure');
+      return null;
+    }
+    return claims.sub;
   } catch {
+    reportFailure('signature', 'signature-verification-failure');
     return null;
   }
 }

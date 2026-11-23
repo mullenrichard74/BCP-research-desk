@@ -104,4 +104,70 @@ describe("Cloudflare Access reviewer identity verification", () => {
       fetcher: fetchJwks(),
     }), null);
   });
+
+  it("reports only fixed stages and reasons for workspace authentication failures", async () => {
+    const failures = [];
+    const reportFailure = (stage, reason) => failures.push({ stage, reason });
+    const verify = (request, overrides = {}) => verifyCloudflareAccessAssertion(request, {
+      teamDomain: issuer,
+      audience,
+      allowLocalHttp: true,
+      fetcher: fetchJwks(),
+      onVerificationFailure: reportFailure,
+      ...overrides,
+    });
+
+    assert.equal(await verify(new Request("https://desk.example.test/api/workspace")), null);
+    assert.deepEqual(failures.pop(), { stage: "assertion", reason: "missing-assertion" });
+
+    assert.equal(await verify(new Request("https://desk.example.test/api/workspace", {
+      headers: { "Cf-Access-Jwt-Assertion": "x".repeat(16_385) },
+    })), null);
+    assert.deepEqual(failures.pop(), { stage: "assertion", reason: "invalid-assertion-length" });
+
+    const wrongIssuer = token({ iss: "http://127.0.0.1:8788" });
+    assert.equal(await verify(new Request("https://desk.example.test/api/workspace", {
+      headers: { "Cf-Access-Jwt-Assertion": wrongIssuer },
+    })), null);
+    assert.deepEqual(failures.pop(), { stage: "claims", reason: "issuer-mismatch" });
+
+    const wrongAudience = token({ aud: "other-app" });
+    assert.equal(await verify(new Request("https://desk.example.test/api/workspace", {
+      headers: { "Cf-Access-Jwt-Assertion": wrongAudience },
+    })), null);
+    assert.deepEqual(failures.pop(), { stage: "claims", reason: "audience-mismatch" });
+
+    const alternateIssuer = "http://127.0.0.1:8789";
+    const withUnavailableJwks = token({ iss: alternateIssuer });
+    assert.equal(await verify(new Request("https://desk.example.test/api/workspace", {
+      headers: { "Cf-Access-Jwt-Assertion": withUnavailableJwks },
+    }), {
+      teamDomain: alternateIssuer,
+      fetcher: async () => { throw new Error("sensitive error detail"); },
+    }), null);
+    assert.deepEqual(failures.pop(), { stage: "jwks", reason: "jwks-fetch-failure" });
+
+    const keylessIssuer = "http://127.0.0.1:8790";
+    const withUnknownKey = token({ iss: keylessIssuer });
+    assert.equal(await verify(new Request("https://desk.example.test/api/workspace", {
+      headers: { "Cf-Access-Jwt-Assertion": withUnknownKey },
+    }), {
+      teamDomain: keylessIssuer,
+      fetcher: async () => Response.json({
+        keys: [{ ...jwk, kid: "different-key" }],
+      }),
+    }), null);
+    assert.deepEqual(failures.pop(), { stage: "jwks", reason: "signing-key-not-found" });
+
+    const differentKey = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      privateKeyEncoding: { format: "pem", type: "pkcs8" },
+    }).privateKey;
+    const forgedSignature = token({}, differentKey);
+    assert.equal(await verify(new Request("https://desk.example.test/api/workspace", {
+      headers: { "Cf-Access-Jwt-Assertion": forgedSignature },
+    })), null);
+    assert.deepEqual(failures.pop(), { stage: "signature", reason: "signature-verification-failure" });
+    assert.equal(failures.length, 0);
+  });
 });
