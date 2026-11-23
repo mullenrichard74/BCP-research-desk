@@ -6,24 +6,35 @@ import { configureToolEnvironment } from "./scripts/tool-environment.mjs";
 import { sites } from "./scripts/vite/sites-vite-plugin";
 import { connectorPreview } from "./scripts/vite/connector-preview-plugin.mjs";
 
-const SITE_CREATOR_PLACEHOLDER_DATABASE_ID =
+const PRODUCTION_WORKER_NAME = "bcp-research-desk";
+const PRODUCTION_D1_DATABASE_NAME = "bcp-research-desk-db";
+const PRODUCTION_D1_DATABASE_ID =
   "53b9b409-19f6-419e-9733-16c1cb607dc2";
 
 const { d1, r2 } = hostingConfig;
+const integrationPersistPath = process.env.BCP_TEST_PERSIST_PATH;
+const integrationAccessVars = process.env.BCP_TEST_ACCESS_JWKS_URL && process.env.BCP_TEST_ACCESS_AUD && process.env.BCP_TEST_ACCESS_JWKS
+  ? {
+      CF_ACCESS_TEAM_DOMAIN: process.env.BCP_TEST_ACCESS_JWKS_URL,
+      CF_ACCESS_AUD: process.env.BCP_TEST_ACCESS_AUD,
+      CF_ACCESS_TEST_JWKS: process.env.BCP_TEST_ACCESS_JWKS,
+    }
+  : undefined;
 
 // macOS Seatbelt blocks FSEvents, so Codex previews need polling for HMR.
 const isCodexSeatbeltSandbox = process.env.CODEX_SANDBOX === "seatbelt";
 const managedLinux = readExecutionProfile() === "managed-linux";
 
-const localBindingConfig = {
+const workerConfig = {
+  name: PRODUCTION_WORKER_NAME,
   main: "./worker/index.ts",
   compatibility_flags: ["nodejs_compat"],
   d1_databases: d1
     ? [
         {
           binding: d1,
-          database_name: "site-creator-d1",
-          database_id: SITE_CREATOR_PLACEHOLDER_DATABASE_ID,
+          database_name: PRODUCTION_D1_DATABASE_NAME,
+          database_id: PRODUCTION_D1_DATABASE_ID,
         },
       ]
     : [],
@@ -59,8 +70,12 @@ export default defineConfig(async ({ command }) => {
       cloudflare({
         viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
         inspectorPort: false,
+        ...(command === "serve" && integrationPersistPath
+          ? { persistState: { path: integrationPersistPath } }
+          : {}),
         config: {
-          ...localBindingConfig,
+          ...workerConfig,
+          ...(command === "serve" && integrationAccessVars ? { vars: integrationAccessVars } : {}),
           ...(command === "serve"
             ? {
                 services: [
