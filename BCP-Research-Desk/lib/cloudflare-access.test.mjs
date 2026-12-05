@@ -137,16 +137,6 @@ describe("Cloudflare Access reviewer identity verification", () => {
     })), null);
     assert.deepEqual(failures.pop(), { stage: "claims", reason: "audience-mismatch" });
 
-    const alternateIssuer = "http://127.0.0.1:8789";
-    const withUnavailableJwks = token({ iss: alternateIssuer });
-    assert.equal(await verify(new Request("https://desk.example.test/api/workspace", {
-      headers: { "Cf-Access-Jwt-Assertion": withUnavailableJwks },
-    }), {
-      teamDomain: alternateIssuer,
-      fetcher: async () => { throw new Error("sensitive error detail"); },
-    }), null);
-    assert.deepEqual(failures.pop(), { stage: "jwks", reason: "jwks-fetch-failure" });
-
     const keylessIssuer = "http://127.0.0.1:8790";
     const withUnknownKey = token({ iss: keylessIssuer });
     assert.equal(await verify(new Request("https://desk.example.test/api/workspace", {
@@ -169,5 +159,62 @@ describe("Cloudflare Access reviewer identity verification", () => {
     })), null);
     assert.deepEqual(failures.pop(), { stage: "signature", reason: "signature-verification-failure" });
     assert.equal(failures.length, 0);
+  });
+
+  it("reports distinct fixed JWKS failure categories and rejects redirects", async () => {
+    const cases = [
+      {
+        port: 8791,
+        reason: "jwks-network-failure",
+        fetcher: async () => { throw new Error("sensitive network detail"); },
+      },
+      {
+        port: 8792,
+        reason: "jwks-redirect-rejected",
+        fetcher: async () => Response.redirect("https://redirect.example.test/certs", 302),
+      },
+      {
+        port: 8793,
+        reason: "jwks-http-failure",
+        fetcher: async () => new Response("sensitive response body", { status: 503 }),
+      },
+      {
+        port: 8794,
+        reason: "jwks-invalid-json",
+        fetcher: async () => new Response("{invalid json", {
+          headers: { "Content-Type": "application/json" },
+        }),
+      },
+      {
+        port: 8795,
+        reason: "jwks-invalid-structure",
+        fetcher: async () => Response.json({ keys: [null] }),
+      },
+    ];
+
+    for (const testCase of cases) {
+      const testIssuer = `http://127.0.0.1:${testCase.port}`;
+      const failures = [];
+      let calls = 0;
+      const fetcher = async (url, options) => {
+        calls += 1;
+        assert.equal(url, `${testIssuer}/cdn-cgi/access/certs`);
+        assert.equal(options.redirect, "manual");
+        return testCase.fetcher();
+      };
+      const request = new Request("https://desk.example.test/api/workspace", {
+        headers: { "Cf-Access-Jwt-Assertion": token({ iss: testIssuer }) },
+      });
+
+      assert.equal(await verifyCloudflareAccessAssertion(request, {
+        teamDomain: testIssuer,
+        audience,
+        allowLocalHttp: true,
+        fetcher,
+        onVerificationFailure: (stage, reason) => failures.push({ stage, reason }),
+      }), null);
+      assert.equal(calls, 2);
+      assert.deepEqual(failures, [{ stage: "jwks", reason: testCase.reason }]);
+    }
   });
 });

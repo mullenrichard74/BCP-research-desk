@@ -30,13 +30,26 @@ type AccessVerificationFailure =
   | 'issuer-mismatch'
   | 'missing-subject'
   | 'audience-mismatch'
-  | 'jwks-fetch-failure'
+  | 'jwks-network-failure'
+  | 'jwks-redirect-rejected'
+  | 'jwks-http-failure'
+  | 'jwks-invalid-json'
+  | 'jwks-invalid-structure'
   | 'signing-key-not-found'
   | 'invalid-signing-key'
   | 'signature-verification-failure';
 
 type AccessJwk = JsonWebKey & { kid?: string; alg?: string; use?: string };
 type CachedKeys = { expiresAt: number; keys: AccessJwk[] };
+type JwksFailure = Extract<
+  AccessVerificationFailure,
+  | 'jwks-network-failure'
+  | 'jwks-redirect-rejected'
+  | 'jwks-http-failure'
+  | 'jwks-invalid-json'
+  | 'jwks-invalid-structure'
+>;
+type JwksResult = { keys: AccessJwk[] } | { failure: JwksFailure };
 
 const jwksCache = new Map<string, CachedKeys>();
 const JWKS_CACHE_TTL = 5 * 60 * 1000;
@@ -92,28 +105,45 @@ async function getJwks(
   fetcher: typeof fetch,
   now: number,
   forceRefresh = false,
-): Promise<AccessJwk[] | undefined> {
+): Promise<JwksResult> {
   const cached = jwksCache.get(issuer);
-  if (!forceRefresh && cached && cached.expiresAt > now) return cached.keys;
+  if (!forceRefresh && cached && cached.expiresAt > now) return { keys: cached.keys };
 
+  let response: Response;
   try {
-    const response = await fetcher(`${issuer}/cdn-cgi/access/certs`, {
+    response = await fetcher(`${issuer}/cdn-cgi/access/certs`, {
       headers: { Accept: 'application/json' },
-      redirect: 'error',
+      redirect: 'manual',
     });
-    if (!response.ok) return undefined;
-    const body: unknown = await response.json();
-    if (!body || typeof body !== 'object' || !Array.isArray((body as { keys?: unknown }).keys)) {
-      return undefined;
-    }
-    const keys = (body as { keys: unknown[] }).keys.filter(
-      (key): key is AccessJwk => !!key && typeof key === 'object' && !Array.isArray(key),
-    );
-    jwksCache.set(issuer, { expiresAt: now + JWKS_CACHE_TTL, keys });
-    return keys;
   } catch {
-    return undefined;
+    return { failure: 'jwks-network-failure' };
   }
+
+  if (response.type === 'opaqueredirect' ||
+      (response.status >= 300 && response.status < 400 && response.headers.has('Location'))) {
+    return { failure: 'jwks-redirect-rejected' };
+  }
+  if (!response.ok) return { failure: 'jwks-http-failure' };
+
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch (error) {
+    return {
+      failure: error instanceof SyntaxError ? 'jwks-invalid-json' : 'jwks-network-failure',
+    };
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body) ||
+      !Array.isArray((body as { keys?: unknown }).keys)) {
+    return { failure: 'jwks-invalid-structure' };
+  }
+  const rawKeys = (body as { keys: unknown[] }).keys;
+  if (rawKeys.some((key) => !key || typeof key !== 'object' || Array.isArray(key))) {
+    return { failure: 'jwks-invalid-structure' };
+  }
+  const keys = rawKeys as AccessJwk[];
+  jwksCache.set(issuer, { expiresAt: now + JWKS_CACHE_TTL, keys });
+  return { keys };
 }
 
 export async function verifyCloudflareAccessAssertion(
@@ -189,15 +219,20 @@ export async function verifyCloudflareAccessAssertion(
       ? parseLocalJwks(config.localJwksJson)
       : undefined;
     const fetcher = config.fetcher ?? fetch;
-    let keys = localKeys ?? await getJwks(issuer, fetcher, now);
-    let key = keys?.find((candidate) => candidate.kid === header.kid);
-    if (!key && !localKeys) {
-      keys = await getJwks(issuer, fetcher, now, true);
-      key = keys?.find((candidate) => candidate.kid === header.kid);
-    }
-    if (!keys) {
-      reportFailure('jwks', 'jwks-fetch-failure');
-      return null;
+    let key: AccessJwk | undefined;
+    if (localKeys) {
+      key = localKeys.find((candidate) => candidate.kid === header.kid);
+    } else {
+      let result = await getJwks(issuer, fetcher, now);
+      key = 'keys' in result ? result.keys.find((candidate) => candidate.kid === header.kid) : undefined;
+      if (!key) {
+        result = await getJwks(issuer, fetcher, now, true);
+        key = 'keys' in result ? result.keys.find((candidate) => candidate.kid === header.kid) : undefined;
+      }
+      if ('failure' in result) {
+        reportFailure('jwks', result.failure);
+        return null;
+      }
     }
     if (!key) {
       reportFailure('jwks', 'signing-key-not-found');
